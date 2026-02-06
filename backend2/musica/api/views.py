@@ -155,9 +155,13 @@ def index(request):
 def music_generation(request):
     if request.method == 'POST':
         if not AI_PACKAGES_AVAILABLE or model is None:
+            # Return mock response for development
             return JsonResponse({
                 "error": "Music generation unavailable",
-                "message": "AI packages are not installed. Install torch, transformers, and diffusers to enable music generation."
+                "message": "AI packages are not installed. Install torch, transformers, and diffusers to enable music generation.",
+                "song1": None,
+                "song2": None,
+                "status": "unavailable"
             }, status=503)
 
         description = request.POST.get('description', '')
@@ -318,30 +322,59 @@ Music makes it clear"""
 
 @csrf_exempt
 def songDetailsFetch(request):
-    """Fetch song details by ID"""
+    """Fetch song details by ID(s)"""
     if request.method == 'GET':
-        song_id = request.GET.get('id')
-        if not song_id:
+        # Support multiple song IDs (song1, song2, etc.) or single id
+        song_ids = []
+
+        # Check for song1, song2, etc.
+        for i in range(1, 10):  # Support up to 9 songs
+            song_id = request.GET.get(f'song{i}')
+            if song_id and song_id != 'undefined':
+                song_ids.append(song_id)
+
+        # Also check for single 'id' parameter
+        single_id = request.GET.get('id')
+        if single_id and single_id != 'undefined':
+            song_ids.append(single_id)
+
+        if not song_ids:
             return JsonResponse({"error": "Song ID required"}, status=400)
 
-        try:
-            song = Song.objects.get(id=song_id)
-            data = {
-                "id": song.id,
-                "title": song.title,
-                "audio_url": song.audio_url,
-                "image_url": song.image_url,
-                "type": song.type,
-                "lyric": song.lyric,
-                "prompt": song.prompt,
-                "tags": song.tags,
-                "duration": song.duration,
-                "play_num": song.play_num,
-                "favorite_num": song.favorite_num,
-            }
-            return JsonResponse(data)
-        except Song.DoesNotExist:
-            return JsonResponse({"error": "Song not found"}, status=404)
+        # Fetch all requested songs
+        songs_data = []
+        for song_id in song_ids:
+            try:
+                song = Song.objects.get(id=song_id)
+                songs_data.append({
+                    "id": song.id,
+                    "title": song.title,
+                    "audioUrl": song.audio_url,  # Match frontend expected format
+                    "imageUrl": song.image_url,
+                    "type": song.type,
+                    "lyric": song.lyric,
+                    "prompt": song.prompt,
+                    "tags": song.tags,
+                    "duration": song.duration,
+                    "playNum": song.play_num,
+                    "favoriteNum": song.favorite_num,
+                })
+            except Song.DoesNotExist:
+                # Return placeholder for missing song
+                songs_data.append({
+                    "id": song_id,
+                    "title": None,
+                    "audioUrl": None,
+                    "imageUrl": None,
+                    "type": None,
+                    "lyric": None,
+                })
+
+        # Return data array if multiple songs, single object if one song
+        if len(song_ids) > 1:
+            return JsonResponse({"data": songs_data})
+        else:
+            return JsonResponse(songs_data[0] if songs_data else {"error": "Song not found"})
     else:
         return JsonResponse({"error": "Method not allowed"}, status=405)
 

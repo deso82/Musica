@@ -272,9 +272,38 @@ def lyricsGeneration(request):
             data = json.loads(request.body)
             prompt = data.get('prompt', 'Write lyrics for a song')
 
-            # For development, return mock lyrics if API key not configured
-            if not hasattr(settings, 'OLLAMA_API_KEY') or not settings.OLLAMA_API_KEY:
-                mock_lyrics = f"""[Verse 1]
+            # Try local Ollama first, fall back to mock lyrics
+            try:
+                # Use local Ollama API (no API key needed)
+                payload = {
+                    "model": "llama3.2:3b",  # Change to your installed model
+                    "prompt": f"""You are a professional songwriter. Write creative song lyrics about: {prompt}
+
+Include:
+- [Verse 1], [Chorus], [Verse 2] structure
+- Rhyming and rhythm
+- Emotional and engaging content
+
+Lyrics:""",
+                    "stream": False
+                }
+
+                # Try local Ollama API first
+                response = requests.post('http://localhost:11434/api/generate', json=payload, timeout=30)
+
+                if response.status_code == 200:
+                    data = response.json()
+                    lyrics = data.get('response', '').strip()
+                    if lyrics:
+                        lyrics_obj = Lyrics.objects.create(prompt=prompt, content=lyrics)
+                        return JsonResponse({"lyrics": lyrics, "id": lyrics_obj.id})
+            except Exception as e:
+                print(f"Ollama error: {e}")
+                # Fall back to mock lyrics
+                pass
+
+            # Fallback to mock lyrics if Ollama is not available
+            mock_lyrics = f"""[Verse 1]
 {prompt}
 In the light of day
 Music shows the way
@@ -290,30 +319,9 @@ Every note we play
 Takes our breath away
 In this moment here
 Music makes it clear"""
-                lyrics_obj = Lyrics.objects.create(prompt=prompt, content=mock_lyrics)
-                return JsonResponse({"lyrics": mock_lyrics, "id": lyrics_obj.id})
+            lyrics_obj = Lyrics.objects.create(prompt=prompt, content=mock_lyrics)
+            return JsonResponse({"lyrics": mock_lyrics, "id": lyrics_obj.id})
 
-            payload = {
-                "model": "llama32-musica-lyric",
-                "prompt": f"Generate lyrics for a song about: {prompt}",
-                "max_tokens": 2000,
-                "temperature": 0.7
-            }
-
-            headers = {
-                'Authorization': f"Bearer {settings.OLLAMA_API_KEY}",
-                'Content-Type': 'application/json',
-            }
-
-            response = requests.post('https://api.ollama.com/v1/completions', headers=headers, json=payload)
-
-            if response.status_code == 200:
-                data = response.json()
-                lyrics = data['choices'][0]['text'].strip()
-                lyrics_obj = Lyrics.objects.create(prompt=prompt, content=lyrics)
-                return JsonResponse({"lyrics": lyrics, "id": lyrics_obj.id})
-            else:
-                return JsonResponse({"error": "Failed to generate lyrics"}, status=response.status_code)
         except Exception as e:
             return JsonResponse({"error": str(e)}, status=500)
     else:

@@ -1,6 +1,6 @@
 import React from "react";
 import { Outlet } from "react-router-dom";
-import Player from "../components/Player";
+import Player from "../Components/Player";
 import Sidebar from "../Components/Sidebar";
 import AudioPlayer from "../Components/AudioPlayer";
 import { activeSongAtom } from "../Variables";

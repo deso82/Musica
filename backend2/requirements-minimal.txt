@@ -1,0 +1,11 @@
+# Minimal requirements for Django to run
+Django==5.2.7
+django-cors-headers==4.9.0
+django-import-export==4.3.10
+tablib==3.9.0
+numpy==2.3.4
+asgiref==3.10.0
+sqlparse==0.5.3
+typing-extensions==4.15.0
+requests
+djangorestframework

@@ -1,42 +1,73 @@
-import soundfile as sf
 import os
+import json
 from django.shortcuts import render
 from django.http import HttpResponse, JsonResponse, StreamingHttpResponse
 from django.views.decorators.csrf import csrf_exempt
 from .models import Song, Lyrics, MusicGenerateRecord
-import torch
-import torchaudio
-import numpy as np
-from transformers import MusicgenForConditionalGeneration, MusicgenProcessor
-from transformers.generation.streamers import BaseStreamer
-from diffusers import StableDiffusionPipeline
-import openai
 from django.conf import settings
 from queue import Queue
 from threading import Thread
 from typing import Optional
+import requests
 
-
-model = MusicgenForConditionalGeneration.from_pretrained("facebook/musicgen-small")
-processor = MusicgenProcessor.from_pretrained("facebook/musicgen-small")
-
+# Try to import AI/ML dependencies (optional for development)
+AI_PACKAGES_AVAILABLE = True
 try:
-    pipe = StableDiffusionPipeline.from_pretrained("stabilityai/stable-diffusion-2-1", torch_dtype=torch.float16)
-    pipe = pipe.to(device)
-except Exception as e:
-    print(f"Error loading Stable Diffusion: {e}")
-    pipe = None  # Handle the case where Stable Diffusion loading fails
+    import soundfile as sf
+    import torch
+    import torchaudio
+    import numpy as np
+    from transformers import MusicgenForConditionalGeneration, MusicgenProcessor
+    from transformers.generation.streamers import BaseStreamer
+    from diffusers import StableDiffusionPipeline
+    import openai
+except ImportError as e:
+    AI_PACKAGES_AVAILABLE = False
+    print(f"Warning: AI packages not available: {e}")
+    print("Music and image generation features will be disabled.")
+    # Create placeholder classes
+    class BaseStreamer:
+        pass
+    np = None
+    torch = None
+
+# Initialize AI models only if packages are available
+model = None
+processor = None
+pipe = None
+
+if AI_PACKAGES_AVAILABLE:
+    try:
+        print("Loading MusicGen model...")
+        model = MusicgenForConditionalGeneration.from_pretrained("facebook/musicgen-small")
+        processor = MusicgenProcessor.from_pretrained("facebook/musicgen-small")
+        print("MusicGen model loaded successfully")
+    except Exception as e:
+        print(f"Error loading MusicGen: {e}")
+
+    try:
+        print("Loading Stable Diffusion model...")
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        pipe = StableDiffusionPipeline.from_pretrained("stabilityai/stable-diffusion-2-1", torch_dtype=torch.float16)
+        pipe = pipe.to(device)
+        print("Stable Diffusion model loaded successfully")
+    except Exception as e:
+        print(f"Error loading Stable Diffusion: {e}")
+        pipe = None
 
 
 class MusicgenStreamer(BaseStreamer):
     def __init__(
         self,
-        model: MusicgenForConditionalGeneration,
+        model,
         device: Optional[str] = None,
         play_steps: Optional[int] = 10,
         stride: Optional[int] = None,
         timeout: Optional[float] = None,
     ):
+        if not AI_PACKAGES_AVAILABLE:
+            raise RuntimeError("AI packages not available")
+
         self.decoder = model.decoder
         self.audio_encoder = model.audio_encoder
         self.generation_config = model.generation_config
@@ -100,7 +131,7 @@ class MusicgenStreamer(BaseStreamer):
 
         self.on_finalized_audio(audio_values[self.to_yield:], stream_end=True)
 
-    def on_finalized_audio(self, audio: np.ndarray, stream_end: bool = False):
+    def on_finalized_audio(self, audio, stream_end: bool = False):
         self.audio_queue.put(audio, timeout=self.timeout)
         if stream_end:
             self.audio_queue.put(self.stop_signal, timeout=self.timeout)
@@ -120,17 +151,15 @@ def index(request):
     return HttpResponse("Hello, world. You're at the musica index.")
 
 
-def home_data(request):
-    start_index = int(request.GET.get('startIndex', 0))
-    page_size = int(request.GET.get('pageSize', 3))
-    songs = Song.objects.all()[start_index:start_index+page_size]
-    data = [{"id": song.id, "title": song.title, "url": song.url} for song in songs]
-    return JsonResponse({"data": data}, safe=True)
-
-
 @csrf_exempt
 def music_generation(request):
     if request.method == 'POST':
+        if not AI_PACKAGES_AVAILABLE or model is None:
+            return JsonResponse({
+                "error": "Music generation unavailable",
+                "message": "AI packages are not installed. Install torch, transformers, and diffusers to enable music generation."
+            }, status=503)
+
         description = request.POST.get('description', '')
         lyrics = request.POST.get('lyrics', '')
         style = request.POST.get('style', '')
@@ -166,16 +195,18 @@ def music_generation(request):
 
         thread = Thread(target=generate_audio)
         thread.start()
-        
+
         def generate_thumbnail(description, seed):
             if pipe is not None:
+                from io import BytesIO
+                import base64
                 image = pipe(description, num_inference_steps=50, guidance_scale=7.5, seed=seed).images[0]
                 buffered = BytesIO()
                 image.save(buffered, format="JPEG")
                 img_str = base64.b64encode(buffered.getvalue()).decode()
                 return img_str
             else:
-                return None  # Or a default image URL
+                return None
 
         # Generate thumbnail in a separate thread
         thumbnail_thread = Thread(target=generate_thumbnail, args=(description, seed))
@@ -191,102 +222,11 @@ def music_generation(request):
         return JsonResponse({"error": "Method not allowed"}, status=405)
 
 
-@csrf_exempt
-def lyrics_generation(request):
-    if request.method == 'POST':
-        prompt = request.POST.get('prompt', 'Write lyrics for a song')
-
-        payload = {
-            "model": "llama32-musica-lyric",
-            "prompt": f"Generate lyrics for a song about: {prompt}",
-            "max_tokens": 2000,
-            "temperature": 0.7
-        }
-
-        headers = {
-            'Authorization': f"Bearer {settings.OLLAMA_API_KEY}",
-            'Content-Type': 'application/json',
-        }
-
-        response = requests.post('https://api.ollama.com/v1/completions', headers=headers, data=json.dumps(payload))
-
-        if response.status_code == 200:
-            data = response.json()
-            lyrics = data['choices'][0]['text'].strip()
-
-            lyrics_obj = Lyrics.objects.create(prompt=prompt, content=lyrics)
-
-            return JsonResponse({"lyrics": lyrics, "id": lyrics_obj.id}, safe=True)
-        else:
-            return JsonResponse({"error": "Failed to generate lyrics"}, status=response.status_code)
-    else:
-        return JsonResponse({"error": "Method not allowed"}, status=405)
-
-
-def list_songs(request):
-    page = request.GET.get('page', 1)
-    page_size = request.GET.get('page_size', 10)
-
-    try:
-        page = int(page)
-        page_size = int(page_size)
-    except ValueError:
-        return JsonResponse({"error": "Invalid page or page_size parameter"}, status=400)
-
-    if page < 1 or page_size < 1:
-        return JsonResponse({"error": "Page and page_size must be positive integers"}, status=400)
-
-    songs = Song.objects.all().order_by('-id')
-    paginator = Paginator(songs, page_size)
-
-    try:
-        songs_page = paginator.page(page)
-    except EmptyPage:
-        return JsonResponse({"error": "Page not found"}, status=404)
-
-    data = [{
-        "id": song.id,
-        "title": song.title,
-        "description": song.description,
-        "style": song.style,
-        "url": song.url
-    } for song in songs_page]
-
-    return JsonResponse({
-        "data": data,
-        "total_pages": paginator.num_pages,
-        "current_page": page,
-        "total_songs": paginator.count
-    }, safe=True)
-
-
-def song_details(request, song_id):
-    try:
-        song_id = int(song_id)
-    except ValueError:
-        return JsonResponse({"error": "Invalid song ID"}, status=400)
-
-    try:
-        song = Song.objects.get(id=song_id)
-    except ObjectDoesNotExist:
-        return JsonResponse({"error": "Song not found"}, status=404)
-
-    try:
-        song.full_clean()
-    except ValidationError as e:
-        return JsonResponse({"error": str(e)}, status=400)
-
-    return JsonResponse({
-        "id": song.id,
-        "title": song.title,
-        "description": song.description,
-        "style": song.style,
-        "url": song.url
-    }, safe=True)
-
-
 def save_audio(audio_tensor):
+    if not AI_PACKAGES_AVAILABLE:
+        raise RuntimeError("AI packages not available for audio processing")
 
+    import uuid
     audio_numpy = audio_tensor.cpu().numpy()
 
     audio_dir = os.path.join(settings.MEDIA_ROOT, 'generated_audio')
@@ -300,3 +240,125 @@ def save_audio(audio_tensor):
     audio_url = settings.MEDIA_URL + f'generated_audio/{filename}'
 
     return audio_url
+
+
+@csrf_exempt
+def homeData(request):
+    """Return home page data"""
+    try:
+        songs = Song.objects.filter(public=True).order_by('-created_date')[:10]
+        data = [{
+            "id": song.id,
+            "title": song.title,
+            "audio_url": song.audio_url,
+            "image_url": song.image_url,
+            "type": song.type,
+            "lyric": song.lyric,
+        } for song in songs]
+        return JsonResponse({"songs": data}, safe=False)
+    except Exception as e:
+        return JsonResponse({"error": str(e)}, status=500)
+
+
+@csrf_exempt
+def lyricsGeneration(request):
+    """Generate lyrics using Ollama API"""
+    if request.method == 'POST':
+        try:
+            data = json.loads(request.body)
+            prompt = data.get('prompt', 'Write lyrics for a song')
+
+            # For development, return mock lyrics if API key not configured
+            if not hasattr(settings, 'OLLAMA_API_KEY') or not settings.OLLAMA_API_KEY:
+                mock_lyrics = f"""[Verse 1]
+{prompt}
+In the light of day
+Music shows the way
+
+[Chorus]
+Sing along with me
+Let the rhythm set you free
+Feel the melody
+In perfect harmony
+
+[Verse 2]
+Every note we play
+Takes our breath away
+In this moment here
+Music makes it clear"""
+                lyrics_obj = Lyrics.objects.create(prompt=prompt, content=mock_lyrics)
+                return JsonResponse({"lyrics": mock_lyrics, "id": lyrics_obj.id})
+
+            payload = {
+                "model": "llama32-musica-lyric",
+                "prompt": f"Generate lyrics for a song about: {prompt}",
+                "max_tokens": 2000,
+                "temperature": 0.7
+            }
+
+            headers = {
+                'Authorization': f"Bearer {settings.OLLAMA_API_KEY}",
+                'Content-Type': 'application/json',
+            }
+
+            response = requests.post('https://api.ollama.com/v1/completions', headers=headers, json=payload)
+
+            if response.status_code == 200:
+                data = response.json()
+                lyrics = data['choices'][0]['text'].strip()
+                lyrics_obj = Lyrics.objects.create(prompt=prompt, content=lyrics)
+                return JsonResponse({"lyrics": lyrics, "id": lyrics_obj.id})
+            else:
+                return JsonResponse({"error": "Failed to generate lyrics"}, status=response.status_code)
+        except Exception as e:
+            return JsonResponse({"error": str(e)}, status=500)
+    else:
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+
+@csrf_exempt
+def songDetailsFetch(request):
+    """Fetch song details by ID"""
+    if request.method == 'GET':
+        song_id = request.GET.get('id')
+        if not song_id:
+            return JsonResponse({"error": "Song ID required"}, status=400)
+
+        try:
+            song = Song.objects.get(id=song_id)
+            data = {
+                "id": song.id,
+                "title": song.title,
+                "audio_url": song.audio_url,
+                "image_url": song.image_url,
+                "type": song.type,
+                "lyric": song.lyric,
+                "prompt": song.prompt,
+                "tags": song.tags,
+                "duration": song.duration,
+                "play_num": song.play_num,
+                "favorite_num": song.favorite_num,
+            }
+            return JsonResponse(data)
+        except Song.DoesNotExist:
+            return JsonResponse({"error": "Song not found"}, status=404)
+    else:
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+
+
+@csrf_exempt
+def corsProxy(request):
+    """CORS proxy for external requests"""
+    if request.method == 'POST':
+        try:
+            data = json.loads(request.body)
+            url = data.get('url')
+            if not url:
+                return JsonResponse({"error": "URL required"}, status=400)
+
+            response = requests.get(url)
+            return JsonResponse({"data": response.content.decode()}, status=response.status_code)
+        except Exception as e:
+            return JsonResponse({"error": str(e)}, status=500)
+    else:
+        return JsonResponse({"error": "Method not allowed"}, status=405)
